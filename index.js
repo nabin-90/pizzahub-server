@@ -5,6 +5,9 @@ import "dotenv/config";
 
 import { connectDB } from "./config/db.js";
 
+import { verifyToken } from "./middleware/verifyToken.js";
+import { verifyRole } from "./middleware/verifyRole.js";
+
 const app = express();
 
 app.use(
@@ -27,6 +30,29 @@ app.get("/health", (req, res) => {
     message: "PizzaHub API is healthy",
   });
 });
+
+// Verify authenticated user
+app.get("/auth/me", verifyToken, (req, res) => {
+  res.send({
+    success: true,
+    message: "JWT verified successfully!",
+    user: req.user,
+  });
+});
+
+// Vendor-only test route
+app.get(
+  "/auth/vendor-check",
+  verifyToken,
+  verifyRole("vendor"),
+  (req, res) => {
+    res.send({
+      success: true,
+      message: "Vendor authorization successful!",
+      user: req.user,
+    });
+  }
+);
 
 const startServer = async () => {
   try {
