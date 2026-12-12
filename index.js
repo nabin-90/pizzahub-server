@@ -152,6 +152,167 @@ app.get("/menu/featured", async (req, res) => {
   }
 });
 
+
+app.get("/menu", async (req, res) => {
+  try {
+    const db = await connectDB();
+
+    const {
+      search = "",
+      category = "",
+      location = "",
+      sort = "newest",
+      page = "1",
+      limit = "12",
+    } = req.query;
+
+    // Escape regex special characters
+    const escapeRegex = (value) =>
+      value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+    const pageNumber = Math.max(1, parseInt(page, 10) || 1);
+    const limitNumber = Math.min(
+      24,
+      Math.max(1, parseInt(limit, 10) || 12)
+    );
+
+    // Public users can only see approved items
+    const query = {
+      status: "approved",
+    };
+
+    if (typeof search === "string" && search.trim()) {
+      query.itemName = {
+        $regex: escapeRegex(search.trim()),
+        $options: "i",
+      };
+    }
+
+    if (typeof category === "string" && category.trim()) {
+      query.category = {
+        $regex: `^${escapeRegex(category.trim())}$`,
+        $options: "i",
+      };
+    }
+
+    if (typeof location === "string" && location.trim()) {
+      query.location = {
+        $regex: escapeRegex(location.trim()),
+        $options: "i",
+      };
+    }
+
+    const sortOptions = {
+      newest: { createdAt: -1 },
+      price_asc: { price: 1 },
+      price_desc: { price: -1 },
+    };
+
+    const sortBy = sortOptions[sort] || sortOptions.newest;
+
+    const totalItems = await db
+      .collection("menuItems")
+      .countDocuments(query);
+
+    const items = await db
+      .collection("menuItems")
+      .find(query)
+      .sort(sortBy)
+      .skip((pageNumber - 1) * limitNumber)
+      .limit(limitNumber)
+      .toArray();
+
+    // Get related vendor information
+    const vendorIds = [
+      ...new Set(
+        items
+          .map((item) => item.vendorId?.toString())
+          .filter(Boolean)
+      ),
+    ];
+
+    const vendorConditions = vendorIds.flatMap((id) => {
+      const conditions = [
+        { id },
+        { _id: id },
+      ];
+
+      if (ObjectId.isValid(id)) {
+        conditions.push({
+          _id: new ObjectId(id),
+        });
+      }
+
+      return conditions;
+    });
+
+    const vendors = vendorConditions.length
+      ? await db
+          .collection("users")
+          .find(
+            { $or: vendorConditions },
+            {
+              projection: {
+                name: 1,
+                image: 1,
+                businessName: 1,
+                subscriptionPlan: 1,
+              },
+            }
+          )
+          .toArray()
+      : [];
+
+    const formattedItems = items.map((item) => {
+      const vendorId = item.vendorId?.toString();
+
+      const vendor = vendors.find(
+        (user) =>
+          String(user.id || "") === vendorId ||
+          String(user._id || "") === vendorId
+      );
+
+      return {
+        ...item,
+        _id: item._id?.toString() || item.id,
+        vendorId,
+        images: Array.isArray(item.images)
+          ? item.images
+          : item.image
+            ? [item.image]
+            : [],
+        vendor: vendor
+          ? {
+              name: vendor.name,
+              businessName: vendor.businessName || vendor.name,
+              image: vendor.image || "",
+              subscriptionPlan: vendor.subscriptionPlan || "free",
+            }
+          : null,
+      };
+    });
+
+    res.status(200).send({
+      success: true,
+      items: formattedItems,
+      pagination: {
+        currentPage: pageNumber,
+        totalItems,
+        totalPages: Math.ceil(totalItems / limitNumber),
+        limit: limitNumber,
+      },
+    });
+  } catch (error) {
+    console.error("Browse menu error:", error);
+
+    res.status(500).send({
+      success: false,
+      message: "Failed to load menu items.",
+    });
+  }
+});
+
+
 // Verify authenticated user
 app.get("/auth/me", verifyToken, (req, res) => {
   res.send({
