@@ -726,6 +726,375 @@ app.get(
   }
 );
 
+// Vendor: Manage own menu item availability
+app.patch(
+  "/vendor/menu-items/:id/availability",
+  verifyToken,
+  verifyRole("vendor"),
+  async (req, res) => {
+    try {
+      const db = await connectDB();
+      const menuItemsCollection = db.collection("menuItems");
+
+      const { id } = req.params;
+      const { available } = req.body || {};
+
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).send({
+          success: false,
+          message: "Invalid menu item ID.",
+        });
+      }
+
+      if (typeof available !== "boolean") {
+        return res.status(400).send({
+          success: false,
+          message: "Availability must be true or false.",
+        });
+      }
+
+      const item = await menuItemsCollection.findOne({
+        _id: new ObjectId(id),
+        vendorId: req.user.id,
+      });
+
+      if (!item) {
+        return res.status(404).send({
+          success: false,
+          message: "Menu item not found.",
+        });
+      }
+
+      if (!["approved", "inactive"].includes(item.status)) {
+        return res.status(409).send({
+          success: false,
+          message: "Only approved items can change availability.",
+        });
+      }
+
+      const newStatus = available ? "approved" : "inactive";
+
+      // Already in the requested state
+      if (item.status === newStatus) {
+        return res.status(200).send({
+          success: true,
+          message: `Menu item is already ${newStatus}.`,
+          status: newStatus,
+        });
+      }
+
+      // Check Free plan limit before reactivating an item
+      if (available) {
+        const expiryTime = req.user.subscriptionExpiresAt
+          ? new Date(req.user.subscriptionExpiresAt).getTime()
+          : 0;
+
+        const isPremium =
+          req.user.subscriptionPlan === "premium" &&
+          Number.isFinite(expiryTime) &&
+          expiryTime > Date.now();
+
+        if (!isPremium) {
+          const activeItems = await menuItemsCollection.countDocuments({
+            vendorId: req.user.id,
+            status: "approved",
+          });
+
+          if (activeItems >= 3) {
+            return res.status(409).send({
+              success: false,
+              message:
+                "Free plan allows a maximum of 3 active items. Upgrade to Premium.",
+            });
+          }
+        }
+      }
+
+      const result = await menuItemsCollection.updateOne(
+        {
+          _id: new ObjectId(id),
+          vendorId: req.user.id,
+          status: item.status,
+        },
+        {
+          $set: {
+            status: newStatus,
+          },
+        }
+      );
+
+      if (result.modifiedCount === 0) {
+        return res.status(409).send({
+          success: false,
+          message: "Menu item availability could not be updated.",
+        });
+      }
+
+      res.status(200).send({
+        success: true,
+        message: `Menu item ${available ? "activated" : "deactivated"} successfully.`,
+        status: newStatus,
+      });
+    } catch (error) {
+      console.error("Update menu availability error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Failed to update menu availability.",
+      });
+    }
+  }
+);
+
+// Vendor: Update own menu item
+app.patch(
+  "/vendor/menu-items/:id",
+  verifyToken,
+  verifyRole("vendor"),
+  async (req, res) => {
+    try {
+      const db = await connectDB();
+      const menuItemsCollection = db.collection("menuItems");
+
+      const { id } = req.params;
+      const {
+        itemName,
+        category,
+        description,
+        price,
+        location,
+        images,
+      } = req.body || {};
+
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).send({
+          success: false,
+          message: "Invalid menu item ID.",
+        });
+      }
+
+      // Find only the vendor's own item
+      const existingItem = await menuItemsCollection.findOne({
+        _id: new ObjectId(id),
+        vendorId: req.user.id,
+      });
+
+      if (!existingItem) {
+        return res.status(404).send({
+          success: false,
+          message: "Menu item not found.",
+        });
+      }
+
+      const allowedCategories = [
+        "Classic Pizzas",
+        "Vegetarian Pizzas",
+        "Meat Lovers",
+        "Specialty / Gourmet Pizzas",
+        "Sides & Appetizers",
+        "Beverages & Desserts",
+      ];
+
+      if (
+        typeof itemName !== "string" ||
+        itemName.trim().length < 2 ||
+        itemName.trim().length > 100
+      ) {
+        return res.status(400).send({
+          success: false,
+          message: "Item name must be between 2 and 100 characters.",
+        });
+      }
+
+      if (!allowedCategories.includes(category)) {
+        return res.status(400).send({
+          success: false,
+          message: "Invalid menu category.",
+        });
+      }
+
+      if (
+        typeof description !== "string" ||
+        description.trim().length < 10 ||
+        description.trim().length > 2000
+      ) {
+        return res.status(400).send({
+          success: false,
+          message: "Description must be between 10 and 2000 characters.",
+        });
+      }
+
+      const numericPrice = Number(price);
+
+      if (!Number.isFinite(numericPrice) || numericPrice <= 0) {
+        return res.status(400).send({
+          success: false,
+          message: "Please provide a valid price.",
+        });
+      }
+
+      if (
+        typeof location !== "string" ||
+        location.trim().length < 2 ||
+        location.trim().length > 120
+      ) {
+        return res.status(400).send({
+          success: false,
+          message: "Please provide a valid location.",
+        });
+      }
+
+      const isValidImgBBUrl = (value) => {
+        try {
+          const url = new URL(value);
+
+          return (
+            url.protocol === "https:" &&
+            (url.hostname === "ibb.co" ||
+              url.hostname.endsWith(".ibb.co"))
+          );
+        } catch {
+          return false;
+        }
+      };
+
+      if (
+        !Array.isArray(images) ||
+        images.length < 1 ||
+        images.length > 4 ||
+        !images.every(isValidImgBBUrl)
+      ) {
+        return res.status(400).send({
+          success: false,
+          message: "Please provide 1 to 4 valid ImgBB image URLs.",
+        });
+      }
+
+      // Updated menu items must be reviewed by Admin again.
+      const result = await menuItemsCollection.updateOne(
+        {
+          _id: new ObjectId(id),
+          vendorId: req.user.id,
+        },
+        {
+          $set: {
+            itemName: itemName.trim(),
+            category,
+            description: description.trim(),
+            price: numericPrice,
+            location: location.trim(),
+            images,
+            status: "pending",
+          },
+          $unset: {
+            rejectionReason: "",
+            reviewedAt: "",
+            reviewedBy: "",
+          },
+        }
+      );
+
+      if (result.modifiedCount === 0) {
+        return res.status(400).send({
+          success: false,
+          message: "No changes were made to this menu item.",
+        });
+      }
+
+      const updatedItem = await menuItemsCollection.findOne({
+        _id: new ObjectId(id),
+        vendorId: req.user.id,
+      });
+
+      res.status(200).send({
+        success: true,
+        message: "Menu item updated. Waiting for admin approval.",
+        item: updatedItem,
+      });
+    } catch (error) {
+      console.error("Update vendor menu item error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Failed to update menu item.",
+      });
+    }
+  }
+);
+
+// Vendor: Delete own menu item
+app.delete(
+  "/vendor/menu-items/:id",
+  verifyToken,
+  verifyRole("vendor"),
+  async (req, res) => {
+    try {
+      const db = await connectDB();
+
+      const menuItemsCollection = db.collection("menuItems");
+      const ordersCollection = db.collection("orders");
+
+      const { id } = req.params;
+
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).send({
+          success: false,
+          message: "Invalid menu item ID.",
+        });
+      }
+
+      const item = await menuItemsCollection.findOne({
+        _id: new ObjectId(id),
+        vendorId: req.user.id,
+      });
+
+      if (!item) {
+        return res.status(404).send({
+          success: false,
+          message: "Menu item not found.",
+        });
+      }
+
+      // Preserve existing order history
+      const existingOrder = await ordersCollection.findOne({
+        itemId: id,
+      });
+
+      if (existingOrder) {
+        return res.status(409).send({
+          success: false,
+          message:
+            "This item has order history and cannot be deleted. You can set it inactive instead.",
+        });
+      }
+
+      const result = await menuItemsCollection.deleteOne({
+        _id: new ObjectId(id),
+        vendorId: req.user.id,
+      });
+
+      if (result.deletedCount === 0) {
+        return res.status(404).send({
+          success: false,
+          message: "Menu item could not be deleted.",
+        });
+      }
+
+      res.status(200).send({
+        success: true,
+        message: "Menu item deleted successfully.",
+      });
+    } catch (error) {
+      console.error("Delete vendor menu item error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Failed to delete menu item.",
+      });
+    }
+  }
+);
+
 // Admin: Get menu items by status
 app.get(
   "/admin/menu-items",
