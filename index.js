@@ -694,6 +694,38 @@ app.post("/menu-items", verifyToken, verifyRole("vendor"), async (req, res) => {
   }
 });
 
+// Vendor: Get own menu items
+app.get(
+  "/vendor/menu-items",
+  verifyToken,
+  verifyRole("vendor"),
+  async (req, res) => {
+    try {
+      const db = await connectDB();
+      const menuItemsCollection = db.collection("menuItems");
+
+      const items = await menuItemsCollection
+        .find({
+          vendorId: req.user.id,
+        })
+        .sort({ createdAt: -1 })
+        .toArray();
+
+      res.status(200).send({
+        success: true,
+        items,
+      });
+    } catch (error) {
+      console.error("Vendor menu items fetch error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Failed to fetch your menu items.",
+      });
+    }
+  }
+);
+
 // Admin: Get menu items by status
 app.get(
   "/admin/menu-items",
