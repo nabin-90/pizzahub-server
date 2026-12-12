@@ -743,6 +743,207 @@ app.post(
   }
 );
 
+// Admin: Get menu items by status
+app.get(
+  "/admin/menu-items",
+  verifyToken,
+  verifyRole("admin"),
+  async (req, res) => {
+    try {
+      const status = req.query.status || "pending";
+
+      const allowedStatuses = [
+        "pending",
+        "approved",
+        "rejected",
+        "inactive",
+        "all",
+      ];
+
+      if (!allowedStatuses.includes(status)) {
+        return res.status(400).send({
+          message: "Invalid menu item status",
+        });
+      }
+
+      const filter = status === "all" ? {} : { status };
+
+      const items = await menuItemsCollection
+        .find(filter)
+        .sort({ createdAt: -1 })
+        .limit(100)
+        .toArray();
+
+      res.send(items);
+    } catch (error) {
+      console.error("Admin menu fetch error:", error);
+
+      res.status(500).send({
+        message: "Failed to fetch menu items",
+      });
+    }
+  }
+);
+
+// Admin: Approve or reject a menu item
+app.patch(
+  "/admin/menu-items/:id/status",
+  verifyToken,
+  verifyRole("admin"),
+  async (req, res) => {
+    try {
+      const { id } = req.params;
+      const { status, rejectionReason } = req.body;
+
+      // Validate MongoDB ObjectId
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).send({
+          message: "Invalid menu item ID",
+        });
+      }
+
+      // Validate status
+      if (!["approved", "rejected"].includes(status)) {
+        return res.status(400).send({
+          message: "Status must be approved or rejected",
+        });
+      }
+
+      // Validate rejection reason
+      if (
+        rejectionReason !== undefined &&
+        (typeof rejectionReason !== "string" ||
+          rejectionReason.trim().length > 500)
+      ) {
+        return res.status(400).send({
+          message: "Rejection reason must be 500 characters or less",
+        });
+      }
+
+      // Find menu item
+      const item = await menuItemsCollection.findOne({
+        _id: new ObjectId(id),
+      });
+
+      if (!item) {
+        return res.status(404).send({
+          message: "Menu item not found",
+        });
+      }
+
+      // Only pending items can be reviewed
+      if (item.status !== "pending") {
+        return res.status(409).send({
+          message: "Only pending items can be reviewed",
+        });
+      }
+
+      // Check vendor's subscription and Free plan limit
+      if (status === "approved") {
+        const vendorId = String(item.vendorId);
+
+        // Find the actual vendor, not the admin
+        const vendorQuery = [
+          { id: vendorId },
+          { _id: vendorId },
+        ];
+
+        if (ObjectId.isValid(vendorId)) {
+          vendorQuery.push({
+            _id: new ObjectId(vendorId),
+          });
+        }
+
+        const vendor = await usersCollection.findOne({
+          $or: vendorQuery,
+        });
+
+        if (!vendor) {
+          return res.status(404).send({
+            message: "Vendor not found",
+          });
+        }
+
+        const expiry = vendor.subscriptionExpiresAt
+          ? new Date(vendor.subscriptionExpiresAt).getTime()
+          : 0;
+
+        const isPremium =
+          vendor.subscriptionPlan === "premium" &&
+          expiry > Date.now();
+
+        // Free vendors can have a maximum of 3 approved items
+        if (!isPremium) {
+          const activeItems = await menuItemsCollection.countDocuments({
+            vendorId: item.vendorId,
+            status: "approved",
+          });
+
+          if (activeItems >= 3) {
+            return res.status(409).send({
+              message:
+                "This vendor has reached the Free plan limit of 3 active menu items.",
+            });
+          }
+        }
+      }
+
+      // Prepare update fields
+      const updateFields = {
+        status,
+        reviewedAt: new Date(),
+        reviewedBy: req.user.id,
+      };
+
+      if (status === "rejected" && rejectionReason?.trim()) {
+        updateFields.rejectionReason = rejectionReason.trim();
+      }
+
+      const updateOperation = {
+        $set: updateFields,
+        $unset: {
+          rejectionReason: "",
+        },
+      };
+
+      // Preserve rejection reason only when rejecting with a reason
+      if (status === "rejected" && rejectionReason?.trim()) {
+        delete updateOperation.$unset;
+      }
+
+      // Update only if the item is still pending
+      const result = await menuItemsCollection.updateOne(
+        {
+          _id: new ObjectId(id),
+          status: "pending",
+        },
+        updateOperation
+      );
+
+      if (result.modifiedCount === 0) {
+        return res.status(409).send({
+          message: "This menu item has already been reviewed",
+        });
+      }
+
+      // Get updated item
+      const updatedItem = await menuItemsCollection.findOne({
+        _id: new ObjectId(id),
+      });
+
+      res.send({
+        message: `Menu item ${status} successfully`,
+        item: updatedItem,
+      });
+    } catch (error) {
+      console.error("Admin menu review error:", error);
+
+      res.status(500).send({
+        message: "Failed to update menu item status",
+      });
+    }
+  }
+);
 
 // Verify authenticated user
 app.get("/auth/me", verifyToken, (req, res) => {
