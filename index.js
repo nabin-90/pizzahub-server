@@ -568,6 +568,182 @@ app.post(
 );
 
 
+// Create menu item - Vendor only
+app.post(
+  "/menu-items",
+  verifyToken,
+  verifyRole("vendor"),
+  async (req, res) => {
+    try {
+      const {
+        itemName,
+        category,
+        description,
+        price,
+        location,
+        images,
+      } = req.body || {};
+
+      const allowedCategories = [
+        "Classic Pizzas",
+        "Vegetarian Pizzas",
+        "Meat Lovers",
+        "Specialty / Gourmet Pizzas",
+        "Sides & Appetizers",
+        "Beverages & Desserts",
+      ];
+
+      // Validate item name
+      if (
+        typeof itemName !== "string" ||
+        itemName.trim().length < 2 ||
+        itemName.trim().length > 100
+      ) {
+        return res.status(400).send({
+          success: false,
+          message: "Item name must be between 2 and 100 characters.",
+        });
+      }
+
+      // Validate category
+      if (!allowedCategories.includes(category)) {
+        return res.status(400).send({
+          success: false,
+          message: "Please select a valid menu category.",
+        });
+      }
+
+      // Validate description
+      if (
+        typeof description !== "string" ||
+        description.trim().length < 10 ||
+        description.trim().length > 2000
+      ) {
+        return res.status(400).send({
+          success: false,
+          message: "Description must be between 10 and 2000 characters.",
+        });
+      }
+
+      // Validate price
+      const numericPrice = Number(price);
+
+      if (
+        !Number.isFinite(numericPrice) ||
+        numericPrice <= 0
+      ) {
+        return res.status(400).send({
+          success: false,
+          message: "Please provide a valid price.",
+        });
+      }
+
+      // Validate location
+      if (
+        typeof location !== "string" ||
+        location.trim().length < 2 ||
+        location.trim().length > 120
+      ) {
+        return res.status(400).send({
+          success: false,
+          message: "Please provide a valid location.",
+        });
+      }
+
+      // Validate ImgBB URLs
+      const isValidImgBBUrl = (value) => {
+        try {
+          const url = new URL(value);
+
+          return (
+            url.protocol === "https:" &&
+            (
+              url.hostname === "ibb.co" ||
+              url.hostname.endsWith(".ibb.co")
+            )
+          );
+        } catch {
+          return false;
+        }
+      };
+
+      if (
+        !Array.isArray(images) ||
+        images.length < 1 ||
+        images.length > 4 ||
+        !images.every(isValidImgBBUrl)
+      ) {
+        return res.status(400).send({
+          success: false,
+          message: "Please provide 1 to 4 valid ImgBB image URLs.",
+        });
+      }
+
+      const db = await connectDB();
+
+      // Check active Premium subscription
+      const expiryTime = req.user.subscriptionExpiresAt
+        ? new Date(req.user.subscriptionExpiresAt).getTime()
+        : 0;
+
+      const isPremium =
+        req.user.subscriptionPlan === "premium" &&
+        Number.isFinite(expiryTime) &&
+        expiryTime > Date.now();
+
+      // Count approved active menu items
+      const activeItemCount = await db
+        .collection("menuItems")
+        .countDocuments({
+          vendorId: req.user.id,
+          status: "approved",
+        });
+
+      // Free plan: maximum 3 active items
+      if (!isPremium && activeItemCount >= 3) {
+        return res.status(403).send({
+          success: false,
+          message:
+            "Free plan allows a maximum of 3 active items. Upgrade to Premium.",
+        });
+      }
+
+      // Create item using verified Vendor ID
+      const newMenuItem = {
+        vendorId: req.user.id,
+        itemName: itemName.trim(),
+        category,
+        description: description.trim(),
+        price: numericPrice,
+        location: location.trim(),
+        images,
+        status: "pending",
+        createdAt: new Date(),
+      };
+
+      const result = await db
+        .collection("menuItems")
+        .insertOne(newMenuItem);
+
+      return res.status(201).send({
+        success: true,
+        message:
+          "Menu item submitted successfully! Waiting for admin approval.",
+        itemId: result.insertedId.toString(),
+        status: "pending",
+      });
+    } catch (error) {
+      console.error("Create menu item error:", error);
+
+      return res.status(500).send({
+        success: false,
+        message: "Failed to create menu item.",
+      });
+    }
+  }
+);
+
+
 // Verify authenticated user
 app.get("/auth/me", verifyToken, (req, res) => {
   res.send({
