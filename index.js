@@ -10,6 +10,8 @@ import { verifyRole } from "./middleware/verifyRole.js";
 
 import { ObjectId } from "mongodb";
 
+
+
 const app = express();
 
 app.use(
@@ -311,6 +313,259 @@ app.get("/menu", async (req, res) => {
     });
   }
 });
+
+// Get single approved and active menu item
+app.get("/menu/:id", verifyToken, async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).send({
+        success: false,
+        message: "Invalid menu item ID.",
+      });
+    }
+
+    const db = await connectDB();
+
+    const item = await db.collection("menuItems").findOne({
+      _id: new ObjectId(id),
+      status: "approved",
+    });
+
+    if (!item) {
+      return res.status(404).send({
+        success: false,
+        message: "Menu item not found or unavailable.",
+      });
+    }
+
+    const vendorId = item.vendorId?.toString();
+
+    let vendor = null;
+
+    if (vendorId) {
+      const vendorConditions = [
+        { id: vendorId },
+        { _id: vendorId },
+      ];
+
+      if (ObjectId.isValid(vendorId)) {
+        vendorConditions.push({
+          _id: new ObjectId(vendorId),
+        });
+      }
+
+      vendor = await db.collection("users").findOne(
+        {
+          $or: vendorConditions,
+          role: "vendor",
+        },
+        {
+          projection: {
+            name: 1,
+            email: 1,
+            image: 1,
+            businessName: 1,
+            subscriptionPlan: 1,
+          },
+        }
+      );
+    }
+
+    const formattedItem = {
+      ...item,
+      _id: item._id.toString(),
+      vendorId,
+      images: Array.isArray(item.images)
+        ? item.images
+        : item.image
+          ? [item.image]
+          : [],
+      vendor: vendor
+        ? {
+            name: vendor.name,
+            businessName: vendor.businessName || vendor.name,
+            image: vendor.image || "",
+            subscriptionPlan: vendor.subscriptionPlan || "free",
+          }
+        : null,
+    };
+
+    res.status(200).send({
+      success: true,
+      item: formattedItem,
+    });
+  } catch (error) {
+    console.error("Menu details error:", error);
+
+    res.status(500).send({
+      success: false,
+      message: "Failed to load menu item details.",
+    });
+  }
+});
+
+// Create a new customer order
+app.post(
+  "/orders",
+  verifyToken,
+  verifyRole("customer", "vendor"),
+  async (req, res) => {
+    try {
+      const { itemId, deliveryDate, deliveryAddress, message = "" } =
+        req.body || {};
+
+      // Validate item ID
+      if (!itemId || !ObjectId.isValid(itemId)) {
+        return res.status(400).send({
+          success: false,
+          message: "Invalid menu item ID.",
+        });
+      }
+
+      // Validate delivery date
+      if (
+        typeof deliveryDate !== "string" ||
+        !/^\d{4}-\d{2}-\d{2}$/.test(deliveryDate)
+      ) {
+        return res.status(400).send({
+          success: false,
+          message: "Please provide a valid delivery date.",
+        });
+      }
+
+      const parsedDate = new Date(
+        `${deliveryDate}T00:00:00.000Z`
+      );
+
+      if (
+        Number.isNaN(parsedDate.getTime()) ||
+        parsedDate.toISOString().slice(0, 10) !== deliveryDate
+      ) {
+        return res.status(400).send({
+          success: false,
+          message: "Invalid calendar date.",
+        });
+      }
+
+      // Validate delivery address
+      if (
+        typeof deliveryAddress !== "string" ||
+        deliveryAddress.trim().length < 8 ||
+        deliveryAddress.trim().length > 300
+      ) {
+        return res.status(400).send({
+          success: false,
+          message: "Delivery address must be between 8 and 300 characters.",
+        });
+      }
+
+      // Validate optional message
+      if (
+        typeof message !== "string" ||
+        message.trim().length > 500
+      ) {
+        return res.status(400).send({
+          success: false,
+          message: "Message cannot exceed 500 characters.",
+        });
+      }
+
+      // Prevent past delivery dates (Bangladesh local date)
+      const today = new Intl.DateTimeFormat("en-CA", {
+        timeZone: "Asia/Dhaka",
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+      }).format(new Date());
+
+      if (deliveryDate < today) {
+        return res.status(400).send({
+          success: false,
+          message: "Delivery date cannot be in the past.",
+        });
+      }
+
+      const db = await connectDB();
+
+      // Only approved menu items can be ordered
+      const item = await db.collection("menuItems").findOne({
+        _id: new ObjectId(itemId),
+        status: "approved",
+      });
+
+      if (!item) {
+        return res.status(404).send({
+          success: false,
+          message: "This menu item is unavailable.",
+        });
+      }
+
+      const vendorId = item.vendorId?.toString();
+
+      if (!vendorId) {
+        return res.status(400).send({
+          success: false,
+          message: "Menu item has no valid vendor.",
+        });
+      }
+
+      // Prevent a vendor from ordering their own item
+      if (vendorId === req.user.id) {
+        return res.status(403).send({
+          success: false,
+          message: "You cannot order your own menu item.",
+        });
+      }
+
+      // Prevent duplicate active orders for the same item/date/customer
+      const existingOrder = await db.collection("orders").findOne({
+        customerId: req.user.id,
+        itemId: item._id.toString(),
+        deliveryDate,
+        status: {
+          $in: ["pending", "accepted"],
+        },
+      });
+
+      if (existingOrder) {
+        return res.status(409).send({
+          success: false,
+          message:
+            "You already have an active order for this item and delivery date.",
+        });
+      }
+
+      // Never trust customerId, vendorId or status from frontend
+      const newOrder = {
+        itemId: item._id.toString(),
+        vendorId,
+        customerId: req.user.id,
+        deliveryDate,
+        deliveryAddress: deliveryAddress.trim(),
+        message: message.trim(),
+        status: "pending",
+        createdAt: new Date(),
+      };
+
+      const result = await db.collection("orders").insertOne(newOrder);
+
+      res.status(201).send({
+        success: true,
+        message: "Your order has been placed successfully!",
+        orderId: result.insertedId.toString(),
+      });
+    } catch (error) {
+      console.error("Create order error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Failed to place order.",
+      });
+    }
+  }
+);
 
 
 // Verify authenticated user
