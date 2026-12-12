@@ -1,4 +1,3 @@
-
 import express from "express";
 import cors from "cors";
 import "dotenv/config";
@@ -10,14 +9,12 @@ import { verifyRole } from "./middleware/verifyRole.js";
 
 import { ObjectId } from "mongodb";
 
-
-
 const app = express();
 
 app.use(
   cors({
     origin: process.env.CLIENT_URL,
-  })
+  }),
 );
 
 app.use(express.json());
@@ -59,18 +56,13 @@ app.get("/menu/featured", async (req, res) => {
     // Collect unique vendor IDs
     const vendorIds = [
       ...new Set(
-        items
-          .map((item) => item.vendorId?.toString())
-          .filter(Boolean)
+        items.map((item) => item.vendorId?.toString()).filter(Boolean),
       ),
     ];
 
     // Find related vendors
     const vendorConditions = vendorIds.flatMap((id) => {
-      const conditions = [
-        { id },
-        { _id: id },
-      ];
+      const conditions = [{ id }, { _id: id }];
 
       if (ObjectId.isValid(id)) {
         conditions.push({
@@ -94,7 +86,7 @@ app.get("/menu/featured", async (req, res) => {
                 subscriptionPlan: 1,
                 role: 1,
               },
-            }
+            },
           )
           .toArray()
       : [];
@@ -106,7 +98,7 @@ app.get("/menu/featured", async (req, res) => {
       const vendor = vendors.find(
         (user) =>
           String(user.id || "") === vendorId ||
-          String(user._id || "") === vendorId
+          String(user._id || "") === vendorId,
       );
 
       return {
@@ -131,11 +123,9 @@ app.get("/menu/featured", async (req, res) => {
 
     // Give Premium vendors featured placement
     featuredItems.sort((a, b) => {
-      const aPremium =
-        a.vendor?.subscriptionPlan === "premium" ? 1 : 0;
+      const aPremium = a.vendor?.subscriptionPlan === "premium" ? 1 : 0;
 
-      const bPremium =
-        b.vendor?.subscriptionPlan === "premium" ? 1 : 0;
+      const bPremium = b.vendor?.subscriptionPlan === "premium" ? 1 : 0;
 
       return bPremium - aPremium;
     });
@@ -154,7 +144,6 @@ app.get("/menu/featured", async (req, res) => {
   }
 });
 
-
 app.get("/menu", async (req, res) => {
   try {
     const db = await connectDB();
@@ -169,14 +158,10 @@ app.get("/menu", async (req, res) => {
     } = req.query;
 
     // Escape regex special characters
-    const escapeRegex = (value) =>
-      value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
     const pageNumber = Math.max(1, parseInt(page, 10) || 1);
-    const limitNumber = Math.min(
-      24,
-      Math.max(1, parseInt(limit, 10) || 12)
-    );
+    const limitNumber = Math.min(24, Math.max(1, parseInt(limit, 10) || 12));
 
     // Public users can only see approved items
     const query = {
@@ -212,9 +197,7 @@ app.get("/menu", async (req, res) => {
 
     const sortBy = sortOptions[sort] || sortOptions.newest;
 
-    const totalItems = await db
-      .collection("menuItems")
-      .countDocuments(query);
+    const totalItems = await db.collection("menuItems").countDocuments(query);
 
     const items = await db
       .collection("menuItems")
@@ -227,17 +210,12 @@ app.get("/menu", async (req, res) => {
     // Get related vendor information
     const vendorIds = [
       ...new Set(
-        items
-          .map((item) => item.vendorId?.toString())
-          .filter(Boolean)
+        items.map((item) => item.vendorId?.toString()).filter(Boolean),
       ),
     ];
 
     const vendorConditions = vendorIds.flatMap((id) => {
-      const conditions = [
-        { id },
-        { _id: id },
-      ];
+      const conditions = [{ id }, { _id: id }];
 
       if (ObjectId.isValid(id)) {
         conditions.push({
@@ -260,7 +238,7 @@ app.get("/menu", async (req, res) => {
                 businessName: 1,
                 subscriptionPlan: 1,
               },
-            }
+            },
           )
           .toArray()
       : [];
@@ -271,7 +249,7 @@ app.get("/menu", async (req, res) => {
       const vendor = vendors.find(
         (user) =>
           String(user.id || "") === vendorId ||
-          String(user._id || "") === vendorId
+          String(user._id || "") === vendorId,
       );
 
       return {
@@ -345,10 +323,7 @@ app.get("/menu/:id", verifyToken, async (req, res) => {
     let vendor = null;
 
     if (vendorId) {
-      const vendorConditions = [
-        { id: vendorId },
-        { _id: vendorId },
-      ];
+      const vendorConditions = [{ id: vendorId }, { _id: vendorId }];
 
       if (ObjectId.isValid(vendorId)) {
         vendorConditions.push({
@@ -369,7 +344,7 @@ app.get("/menu/:id", verifyToken, async (req, res) => {
             businessName: 1,
             subscriptionPlan: 1,
           },
-        }
+        },
       );
     }
 
@@ -413,8 +388,12 @@ app.post(
   verifyRole("customer", "vendor"),
   async (req, res) => {
     try {
-      const { itemId, deliveryDate, deliveryAddress, message = "" } =
-        req.body || {};
+      const {
+        itemId,
+        deliveryDate,
+        deliveryAddress,
+        message = "",
+      } = req.body || {};
 
       // Validate item ID
       if (!itemId || !ObjectId.isValid(itemId)) {
@@ -435,9 +414,7 @@ app.post(
         });
       }
 
-      const parsedDate = new Date(
-        `${deliveryDate}T00:00:00.000Z`
-      );
+      const parsedDate = new Date(`${deliveryDate}T00:00:00.000Z`);
 
       if (
         Number.isNaN(parsedDate.getTime()) ||
@@ -462,10 +439,7 @@ app.post(
       }
 
       // Validate optional message
-      if (
-        typeof message !== "string" ||
-        message.trim().length > 500
-      ) {
+      if (typeof message !== "string" || message.trim().length > 500) {
         return res.status(400).send({
           success: false,
           message: "Message cannot exceed 500 characters.",
@@ -564,184 +538,161 @@ app.post(
         message: "Failed to place order.",
       });
     }
-  }
+  },
 );
-
 
 // Create menu item - Vendor only
-app.post(
-  "/menu-items",
-  verifyToken,
-  verifyRole("vendor"),
-  async (req, res) => {
-    try {
-      const {
-        itemName,
-        category,
-        description,
-        price,
-        location,
-        images,
-      } = req.body || {};
+app.post("/menu-items", verifyToken, verifyRole("vendor"), async (req, res) => {
+  try {
+    const { itemName, category, description, price, location, images } =
+      req.body || {};
 
-      const allowedCategories = [
-        "Classic Pizzas",
-        "Vegetarian Pizzas",
-        "Meat Lovers",
-        "Specialty / Gourmet Pizzas",
-        "Sides & Appetizers",
-        "Beverages & Desserts",
-      ];
+    const allowedCategories = [
+      "Classic Pizzas",
+      "Vegetarian Pizzas",
+      "Meat Lovers",
+      "Specialty / Gourmet Pizzas",
+      "Sides & Appetizers",
+      "Beverages & Desserts",
+    ];
 
-      // Validate item name
-      if (
-        typeof itemName !== "string" ||
-        itemName.trim().length < 2 ||
-        itemName.trim().length > 100
-      ) {
-        return res.status(400).send({
-          success: false,
-          message: "Item name must be between 2 and 100 characters.",
-        });
-      }
-
-      // Validate category
-      if (!allowedCategories.includes(category)) {
-        return res.status(400).send({
-          success: false,
-          message: "Please select a valid menu category.",
-        });
-      }
-
-      // Validate description
-      if (
-        typeof description !== "string" ||
-        description.trim().length < 10 ||
-        description.trim().length > 2000
-      ) {
-        return res.status(400).send({
-          success: false,
-          message: "Description must be between 10 and 2000 characters.",
-        });
-      }
-
-      // Validate price
-      const numericPrice = Number(price);
-
-      if (
-        !Number.isFinite(numericPrice) ||
-        numericPrice <= 0
-      ) {
-        return res.status(400).send({
-          success: false,
-          message: "Please provide a valid price.",
-        });
-      }
-
-      // Validate location
-      if (
-        typeof location !== "string" ||
-        location.trim().length < 2 ||
-        location.trim().length > 120
-      ) {
-        return res.status(400).send({
-          success: false,
-          message: "Please provide a valid location.",
-        });
-      }
-
-      // Validate ImgBB URLs
-      const isValidImgBBUrl = (value) => {
-        try {
-          const url = new URL(value);
-
-          return (
-            url.protocol === "https:" &&
-            (
-              url.hostname === "ibb.co" ||
-              url.hostname.endsWith(".ibb.co")
-            )
-          );
-        } catch {
-          return false;
-        }
-      };
-
-      if (
-        !Array.isArray(images) ||
-        images.length < 1 ||
-        images.length > 4 ||
-        !images.every(isValidImgBBUrl)
-      ) {
-        return res.status(400).send({
-          success: false,
-          message: "Please provide 1 to 4 valid ImgBB image URLs.",
-        });
-      }
-
-      const db = await connectDB();
-
-      // Check active Premium subscription
-      const expiryTime = req.user.subscriptionExpiresAt
-        ? new Date(req.user.subscriptionExpiresAt).getTime()
-        : 0;
-
-      const isPremium =
-        req.user.subscriptionPlan === "premium" &&
-        Number.isFinite(expiryTime) &&
-        expiryTime > Date.now();
-
-      // Count approved active menu items
-      const activeItemCount = await db
-        .collection("menuItems")
-        .countDocuments({
-          vendorId: req.user.id,
-          status: "approved",
-        });
-
-      // Free plan: maximum 3 active items
-      if (!isPremium && activeItemCount >= 3) {
-        return res.status(403).send({
-          success: false,
-          message:
-            "Free plan allows a maximum of 3 active items. Upgrade to Premium.",
-        });
-      }
-
-      // Create item using verified Vendor ID
-      const newMenuItem = {
-        vendorId: req.user.id,
-        itemName: itemName.trim(),
-        category,
-        description: description.trim(),
-        price: numericPrice,
-        location: location.trim(),
-        images,
-        status: "pending",
-        createdAt: new Date(),
-      };
-
-      const result = await db
-        .collection("menuItems")
-        .insertOne(newMenuItem);
-
-      return res.status(201).send({
-        success: true,
-        message:
-          "Menu item submitted successfully! Waiting for admin approval.",
-        itemId: result.insertedId.toString(),
-        status: "pending",
-      });
-    } catch (error) {
-      console.error("Create menu item error:", error);
-
-      return res.status(500).send({
+    // Validate item name
+    if (
+      typeof itemName !== "string" ||
+      itemName.trim().length < 2 ||
+      itemName.trim().length > 100
+    ) {
+      return res.status(400).send({
         success: false,
-        message: "Failed to create menu item.",
+        message: "Item name must be between 2 and 100 characters.",
       });
     }
+
+    // Validate category
+    if (!allowedCategories.includes(category)) {
+      return res.status(400).send({
+        success: false,
+        message: "Please select a valid menu category.",
+      });
+    }
+
+    // Validate description
+    if (
+      typeof description !== "string" ||
+      description.trim().length < 10 ||
+      description.trim().length > 2000
+    ) {
+      return res.status(400).send({
+        success: false,
+        message: "Description must be between 10 and 2000 characters.",
+      });
+    }
+
+    // Validate price
+    const numericPrice = Number(price);
+
+    if (!Number.isFinite(numericPrice) || numericPrice <= 0) {
+      return res.status(400).send({
+        success: false,
+        message: "Please provide a valid price.",
+      });
+    }
+
+    // Validate location
+    if (
+      typeof location !== "string" ||
+      location.trim().length < 2 ||
+      location.trim().length > 120
+    ) {
+      return res.status(400).send({
+        success: false,
+        message: "Please provide a valid location.",
+      });
+    }
+
+    // Validate ImgBB URLs
+    const isValidImgBBUrl = (value) => {
+      try {
+        const url = new URL(value);
+
+        return (
+          url.protocol === "https:" &&
+          (url.hostname === "ibb.co" || url.hostname.endsWith(".ibb.co"))
+        );
+      } catch {
+        return false;
+      }
+    };
+
+    if (
+      !Array.isArray(images) ||
+      images.length < 1 ||
+      images.length > 4 ||
+      !images.every(isValidImgBBUrl)
+    ) {
+      return res.status(400).send({
+        success: false,
+        message: "Please provide 1 to 4 valid ImgBB image URLs.",
+      });
+    }
+
+    const db = await connectDB();
+
+    // Check active Premium subscription
+    const expiryTime = req.user.subscriptionExpiresAt
+      ? new Date(req.user.subscriptionExpiresAt).getTime()
+      : 0;
+
+    const isPremium =
+      req.user.subscriptionPlan === "premium" &&
+      Number.isFinite(expiryTime) &&
+      expiryTime > Date.now();
+
+    // Count approved active menu items
+    const activeItemCount = await db.collection("menuItems").countDocuments({
+      vendorId: req.user.id,
+      status: "approved",
+    });
+
+    // Free plan: maximum 3 active items
+    if (!isPremium && activeItemCount >= 3) {
+      return res.status(403).send({
+        success: false,
+        message:
+          "Free plan allows a maximum of 3 active items. Upgrade to Premium.",
+      });
+    }
+
+    // Create item using verified Vendor ID
+    const newMenuItem = {
+      vendorId: req.user.id,
+      itemName: itemName.trim(),
+      category,
+      description: description.trim(),
+      price: numericPrice,
+      location: location.trim(),
+      images,
+      status: "pending",
+      createdAt: new Date(),
+    };
+
+    const result = await db.collection("menuItems").insertOne(newMenuItem);
+
+    return res.status(201).send({
+      success: true,
+      message: "Menu item submitted successfully! Waiting for admin approval.",
+      itemId: result.insertedId.toString(),
+      status: "pending",
+    });
+  } catch (error) {
+    console.error("Create menu item error:", error);
+
+    return res.status(500).send({
+      success: false,
+      message: "Failed to create menu item.",
+    });
   }
-);
+});
 
 // Admin: Get menu items by status
 app.get(
@@ -750,6 +701,9 @@ app.get(
   verifyRole("admin"),
   async (req, res) => {
     try {
+      const db = await connectDB();
+      const menuItemsCollection = db.collection("menuItems");
+
       const status = req.query.status || "pending";
 
       const allowedStatuses = [
@@ -782,7 +736,7 @@ app.get(
         message: "Failed to fetch menu items",
       });
     }
-  }
+  },
 );
 
 // Admin: Approve or reject a menu item
@@ -792,6 +746,11 @@ app.patch(
   verifyRole("admin"),
   async (req, res) => {
     try {
+      const db = await connectDB();
+
+      const menuItemsCollection = db.collection("menuItems");
+      const usersCollection = db.collection("users");
+
       const { id } = req.params;
       const { status, rejectionReason } = req.body;
 
@@ -843,10 +802,7 @@ app.patch(
         const vendorId = String(item.vendorId);
 
         // Find the actual vendor, not the admin
-        const vendorQuery = [
-          { id: vendorId },
-          { _id: vendorId },
-        ];
+        const vendorQuery = [{ id: vendorId }, { _id: vendorId }];
 
         if (ObjectId.isValid(vendorId)) {
           vendorQuery.push({
@@ -869,8 +825,7 @@ app.patch(
           : 0;
 
         const isPremium =
-          vendor.subscriptionPlan === "premium" &&
-          expiry > Date.now();
+          vendor.subscriptionPlan === "premium" && expiry > Date.now();
 
         // Free vendors can have a maximum of 3 approved items
         if (!isPremium) {
@@ -917,7 +872,7 @@ app.patch(
           _id: new ObjectId(id),
           status: "pending",
         },
-        updateOperation
+        updateOperation,
       );
 
       if (result.modifiedCount === 0) {
@@ -942,7 +897,7 @@ app.patch(
         message: "Failed to update menu item status",
       });
     }
-  }
+  },
 );
 
 // Verify authenticated user
@@ -955,18 +910,13 @@ app.get("/auth/me", verifyToken, (req, res) => {
 });
 
 // Vendor-only test route
-app.get(
-  "/auth/vendor-check",
-  verifyToken,
-  verifyRole("vendor"),
-  (req, res) => {
-    res.send({
-      success: true,
-      message: "Vendor authorization successful!",
-      user: req.user,
-    });
-  }
-);
+app.get("/auth/vendor-check", verifyToken, verifyRole("vendor"), (req, res) => {
+  res.send({
+    success: true,
+    message: "Vendor authorization successful!",
+    user: req.user,
+  });
+});
 
 const startServer = async () => {
   try {
