@@ -8,6 +8,8 @@ import { connectDB } from "./config/db.js";
 import { verifyToken } from "./middleware/verifyToken.js";
 import { verifyRole } from "./middleware/verifyRole.js";
 
+import { ObjectId } from "mongodb";
+
 const app = express();
 
 app.use(
@@ -29,6 +31,125 @@ app.get("/health", (req, res) => {
     success: true,
     message: "PizzaHub API is healthy",
   });
+});
+
+// Get featured approved and active menu items
+app.get("/menu/featured", async (req, res) => {
+  try {
+    const db = await connectDB();
+
+    // Approved items only.
+    // Inactive items have status "inactive", so they are excluded.
+    const items = await db
+      .collection("menuItems")
+      .find({ status: "approved" })
+      .sort({ createdAt: -1 })
+      .limit(30)
+      .toArray();
+
+    if (items.length === 0) {
+      return res.status(200).send({
+        success: true,
+        items: [],
+      });
+    }
+
+    // Collect unique vendor IDs
+    const vendorIds = [
+      ...new Set(
+        items
+          .map((item) => item.vendorId?.toString())
+          .filter(Boolean)
+      ),
+    ];
+
+    // Find related vendors
+    const vendorConditions = vendorIds.flatMap((id) => {
+      const conditions = [
+        { id },
+        { _id: id },
+      ];
+
+      if (ObjectId.isValid(id)) {
+        conditions.push({
+          _id: new ObjectId(id),
+        });
+      }
+
+      return conditions;
+    });
+
+    const vendors = vendorConditions.length
+      ? await db
+          .collection("users")
+          .find(
+            { $or: vendorConditions },
+            {
+              projection: {
+                name: 1,
+                image: 1,
+                businessName: 1,
+                subscriptionPlan: 1,
+                role: 1,
+              },
+            }
+          )
+          .toArray()
+      : [];
+
+    // Attach vendor details to each menu item
+    const featuredItems = items.map((item) => {
+      const vendorId = item.vendorId?.toString();
+
+      const vendor = vendors.find(
+        (user) =>
+          String(user.id || "") === vendorId ||
+          String(user._id || "") === vendorId
+      );
+
+      return {
+        ...item,
+        _id: item._id?.toString() || item.id,
+        vendorId,
+        images: Array.isArray(item.images)
+          ? item.images
+          : item.image
+            ? [item.image]
+            : [],
+        vendor: vendor
+          ? {
+              name: vendor.name,
+              businessName: vendor.businessName || vendor.name,
+              image: vendor.image || "",
+              subscriptionPlan: vendor.subscriptionPlan || "free",
+            }
+          : null,
+      };
+    });
+
+    // Give Premium vendors featured placement
+    featuredItems.sort((a, b) => {
+      const aPremium =
+        a.vendor?.subscriptionPlan === "premium" ? 1 : 0;
+
+      const bPremium =
+        b.vendor?.subscriptionPlan === "premium" ? 1 : 0;
+
+      return bPremium - aPremium;
+    });
+
+    res.status(200).send({
+      success: true,
+      items: featuredItems.slice(0, 6),
+    });
+  } catch (error) {
+    console.error("Featured menu error:", error);
+
+    res.status(500).send({
+      success: false,
+      message: "Failed to load featured menu items.",
+    });
+  }
 });
 
 // Verify authenticated user
