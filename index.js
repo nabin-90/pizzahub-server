@@ -1754,6 +1754,166 @@ app.patch(
   },
 );
 
+// Dashboard: Get role-based overview statistics
+app.get("/dashboard/overview", verifyToken, async (req, res) => {
+  try {
+    const db = await connectDB();
+
+    const usersCollection = db.collection("users");
+    const menuItemsCollection = db.collection("menuItems");
+    const ordersCollection = db.collection("orders");
+    const transactionsCollection = db.collection("transactions");
+
+    const userId = req.user.id;
+    const role = String(req.user.role).toLowerCase();
+
+    // Vendor Dashboard Statistics
+    if (role === "vendor") {
+      const [
+        totalMenuItems,
+        activeMenuItems,
+        pendingOrders,
+        acceptedOrders,
+      ] = await Promise.all([
+        menuItemsCollection.countDocuments({
+          vendorId: userId,
+        }),
+
+        menuItemsCollection.countDocuments({
+          vendorId: userId,
+          status: "approved",
+        }),
+
+        ordersCollection.countDocuments({
+          vendorId: userId,
+          status: "pending",
+        }),
+
+        ordersCollection.countDocuments({
+          vendorId: userId,
+          status: "accepted",
+        }),
+      ]);
+
+      return res.status(200).send({
+        success: true,
+        role,
+        stats: {
+          totalMenuItems,
+          activeMenuItems,
+          pendingOrders,
+          acceptedOrders,
+          subscriptionPlan: req.user.subscriptionPlan || "free",
+          subscriptionExpiresAt:
+            req.user.subscriptionExpiresAt || null,
+        },
+      });
+    }
+
+    // Customer Dashboard Statistics
+    if (role === "customer") {
+      const [
+        totalOrders,
+        pendingOrders,
+        acceptedOrders,
+        rejectedOrders,
+        cancelledOrders,
+      ] = await Promise.all([
+        ordersCollection.countDocuments({
+          customerId: userId,
+        }),
+
+        ordersCollection.countDocuments({
+          customerId: userId,
+          status: "pending",
+        }),
+
+        ordersCollection.countDocuments({
+          customerId: userId,
+          status: "accepted",
+        }),
+
+        ordersCollection.countDocuments({
+          customerId: userId,
+          status: "rejected",
+        }),
+
+        ordersCollection.countDocuments({
+          customerId: userId,
+          status: "cancelled",
+        }),
+      ]);
+
+      return res.status(200).send({
+        success: true,
+        role,
+        stats: {
+          totalOrders,
+          pendingOrders,
+          acceptedOrders,
+          rejectedOrders,
+          cancelledOrders,
+        },
+      });
+    }
+
+    // Admin Dashboard Statistics
+    if (role === "admin") {
+      const [
+        totalUsers,
+        totalVendors,
+        totalCustomers,
+        totalMenuItems,
+        pendingMenuItems,
+        totalTransactions,
+      ] = await Promise.all([
+        usersCollection.countDocuments({}),
+
+        usersCollection.countDocuments({
+          role: "vendor",
+        }),
+
+        usersCollection.countDocuments({
+          role: "customer",
+        }),
+
+        menuItemsCollection.countDocuments({}),
+
+        menuItemsCollection.countDocuments({
+          status: "pending",
+        }),
+
+        transactionsCollection.countDocuments({}),
+      ]);
+
+      return res.status(200).send({
+        success: true,
+        role,
+        stats: {
+          totalUsers,
+          totalVendors,
+          totalCustomers,
+          totalMenuItems,
+          pendingMenuItems,
+          totalTransactions,
+        },
+      });
+    }
+
+    return res.status(403).send({
+      success: false,
+      message: "You are not authorized to access dashboard statistics.",
+    });
+  } catch (error) {
+    console.error("Dashboard overview error:", error);
+
+    res.status(500).send({
+      success: false,
+      message: "Failed to load dashboard statistics.",
+    });
+  }
+});
+
 // Verify authenticated user
 app.get("/auth/me", verifyToken, (req, res) => {
   res.send({
