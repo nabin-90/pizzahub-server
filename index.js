@@ -1095,6 +1095,142 @@ app.delete(
   }
 );
 
+// Vendor: Get own customer orders
+app.get(
+  "/vendor/orders",
+  verifyToken,
+  verifyRole("vendor"),
+  async (req, res) => {
+    try {
+      const db = await connectDB();
+
+      const ordersCollection = db.collection("orders");
+      const menuItemsCollection = db.collection("menuItems");
+      const usersCollection = db.collection("users");
+
+      // Only the logged-in vendor's orders
+      const orders = await ordersCollection
+        .find({
+          vendorId: req.user.id,
+        })
+        .sort({ createdAt: -1 })
+        .toArray();
+
+      if (orders.length === 0) {
+        return res.status(200).send({
+          success: true,
+          orders: [],
+        });
+      }
+
+      const itemIds = [
+        ...new Set(
+          orders
+            .map((order) => String(order.itemId))
+            .filter((id) => ObjectId.isValid(id))
+        ),
+      ];
+
+      const customerIds = [
+        ...new Set(
+          orders.map((order) => String(order.customerId))
+        ),
+      ];
+
+      const items = itemIds.length
+        ? await menuItemsCollection
+            .find({
+              _id: {
+                $in: itemIds.map((id) => new ObjectId(id)),
+              },
+            })
+            .toArray()
+        : [];
+
+      const customerConditions = customerIds.flatMap((id) => {
+        const conditions = [
+          { id },
+          { _id: id },
+        ];
+
+        if (ObjectId.isValid(id)) {
+          conditions.push({
+            _id: new ObjectId(id),
+          });
+        }
+
+        return conditions;
+      });
+
+      const customers = customerConditions.length
+        ? await usersCollection
+            .find(
+              {
+                $or: customerConditions,
+                role: "customer",
+              },
+              {
+                projection: {
+                  name: 1,
+                  email: 1,
+                  image: 1,
+                },
+              }
+            )
+            .toArray()
+        : [];
+
+      const formattedOrders = orders.map((order) => {
+        const item = items.find(
+          (menuItem) =>
+            menuItem._id.toString() === String(order.itemId)
+        );
+
+        const customer = customers.find(
+          (user) =>
+            String(user.id || "") === String(order.customerId) ||
+            String(user._id || "") === String(order.customerId)
+        );
+
+        return {
+          ...order,
+          _id: order._id.toString(),
+
+          item: item
+            ? {
+                _id: item._id.toString(),
+                itemName: item.itemName,
+                images: item.images || [],
+                price: item.price,
+                category: item.category,
+              }
+            : null,
+
+          customer: customer
+            ? {
+                name: customer.name || "Customer",
+                email: customer.email || "",
+                image: customer.image || "",
+              }
+            : null,
+        };
+      });
+
+      res.status(200).send({
+        success: true,
+        orders: formattedOrders,
+      });
+    } catch (error) {
+      console.error("Vendor orders fetch error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Failed to fetch customer orders.",
+      });
+    }
+  }
+);
+
 // Admin: Get menu items by status
 app.get(
   "/admin/menu-items",
@@ -1138,6 +1274,91 @@ app.get(
       });
     }
   },
+);
+
+// Vendor: Accept or reject customer order
+app.patch(
+  "/vendor/orders/:id/status",
+  verifyToken,
+  verifyRole("vendor"),
+  async (req, res) => {
+    try {
+      const db = await connectDB();
+      const ordersCollection = db.collection("orders");
+
+      const { id } = req.params;
+      const { status } = req.body || {};
+
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).send({
+          success: false,
+          message: "Invalid order ID.",
+        });
+      }
+
+      if (!["accepted", "rejected"].includes(status)) {
+        return res.status(400).send({
+          success: false,
+          message: "Order status must be accepted or rejected.",
+        });
+      }
+
+      // Verify order ownership
+      const order = await ordersCollection.findOne({
+        _id: new ObjectId(id),
+        vendorId: req.user.id,
+      });
+
+      if (!order) {
+        return res.status(404).send({
+          success: false,
+          message: "Order not found.",
+        });
+      }
+
+      // Only pending orders can be processed
+      if (order.status !== "pending") {
+        return res.status(409).send({
+          success: false,
+          message: "Only pending orders can be accepted or rejected.",
+        });
+      }
+
+      const result = await ordersCollection.updateOne(
+        {
+          _id: new ObjectId(id),
+          vendorId: req.user.id,
+          status: "pending",
+        },
+        {
+          $set: {
+            status,
+            updatedAt: new Date(),
+          },
+        }
+      );
+
+      if (result.modifiedCount === 0) {
+        return res.status(409).send({
+          success: false,
+          message: "This order has already been processed.",
+        });
+      }
+
+      res.status(200).send({
+        success: true,
+        message: `Order ${status} successfully.`,
+        status,
+      });
+    } catch (error) {
+      console.error("Vendor order update error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Failed to update order status.",
+      });
+    }
+  }
 );
 
 // Admin: Approve or reject a menu item
