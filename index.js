@@ -541,6 +541,238 @@ app.post(
   },
 );
 
+// Customer: Get own orders
+app.get(
+  "/customer/orders",
+  verifyToken,
+  verifyRole("customer"),
+  async (req, res) => {
+    try {
+      const db = await connectDB();
+
+      const ordersCollection = db.collection("orders");
+      const menuItemsCollection = db.collection("menuItems");
+      const usersCollection = db.collection("users");
+
+      // Only the logged-in customer's orders
+      const orders = await ordersCollection
+        .find({
+          customerId: req.user.id,
+        })
+        .sort({ createdAt: -1 })
+        .toArray();
+
+      if (orders.length === 0) {
+        return res.status(200).send({
+          success: true,
+          orders: [],
+        });
+      }
+
+      // Collect unique menu item IDs
+      const itemIds = [
+        ...new Set(
+          orders
+            .map((order) => String(order.itemId))
+            .filter((id) => ObjectId.isValid(id))
+        ),
+      ];
+
+      // Collect unique vendor IDs
+      const vendorIds = [
+        ...new Set(
+          orders
+            .map((order) => String(order.vendorId))
+            .filter(Boolean)
+        ),
+      ];
+
+      const items = itemIds.length
+        ? await menuItemsCollection
+            .find({
+              _id: {
+                $in: itemIds.map((id) => new ObjectId(id)),
+              },
+            })
+            .toArray()
+        : [];
+
+      // Support Better Auth string IDs and ObjectId IDs
+      const vendorConditions = vendorIds.flatMap((id) => {
+        const conditions = [
+          { id },
+          { _id: id },
+        ];
+
+        if (ObjectId.isValid(id)) {
+          conditions.push({
+            _id: new ObjectId(id),
+          });
+        }
+
+        return conditions;
+      });
+
+      const vendors = vendorConditions.length
+        ? await usersCollection
+            .find(
+              {
+                $or: vendorConditions,
+                role: "vendor",
+              },
+              {
+                projection: {
+                  name: 1,
+                  email: 1,
+                  image: 1,
+                  businessName: 1,
+                  subscriptionPlan: 1,
+                },
+              }
+            )
+            .toArray()
+        : [];
+
+      // Attach item and vendor details
+      const formattedOrders = orders.map((order) => {
+        const item = items.find(
+          (menuItem) =>
+            menuItem._id.toString() === String(order.itemId)
+        );
+
+        const vendor = vendors.find(
+          (user) =>
+            String(user.id || "") === String(order.vendorId) ||
+            String(user._id || "") === String(order.vendorId)
+        );
+
+        return {
+          ...order,
+          _id: order._id.toString(),
+
+          item: item
+            ? {
+                _id: item._id.toString(),
+                itemName: item.itemName,
+                images: Array.isArray(item.images)
+                  ? item.images
+                  : item.image
+                    ? [item.image]
+                    : [],
+                price: item.price,
+                category: item.category,
+                location: item.location,
+              }
+            : null,
+
+          vendor: vendor
+            ? {
+                name: vendor.name || "Vendor",
+                businessName:
+                  vendor.businessName || vendor.name || "Restaurant",
+                email: vendor.email || "",
+                image: vendor.image || "",
+                subscriptionPlan: vendor.subscriptionPlan || "free",
+              }
+            : null,
+        };
+      });
+
+      res.status(200).send({
+        success: true,
+        orders: formattedOrders,
+      });
+    } catch (error) {
+      console.error("Customer orders fetch error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Failed to fetch your orders.",
+      });
+    }
+  }
+);
+
+// Customer: Cancel own pending order
+app.patch(
+  "/customer/orders/:id/cancel",
+  verifyToken,
+  verifyRole("customer"),
+  async (req, res) => {
+    try {
+      const db = await connectDB();
+      const ordersCollection = db.collection("orders");
+
+      const { id } = req.params;
+
+      // Validate order ID
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).send({
+          success: false,
+          message: "Invalid order ID.",
+        });
+      }
+
+      // Find only the logged-in customer's order
+      const order = await ordersCollection.findOne({
+        _id: new ObjectId(id),
+        customerId: req.user.id,
+      });
+
+      if (!order) {
+        return res.status(404).send({
+          success: false,
+          message: "Order not found.",
+        });
+      }
+
+      // Only pending orders can be cancelled
+      if (order.status !== "pending") {
+        return res.status(409).send({
+          success: false,
+          message: "Only pending orders can be cancelled.",
+        });
+      }
+
+      // Atomic update: only if it is still pending
+      const result = await ordersCollection.updateOne(
+        {
+          _id: new ObjectId(id),
+          customerId: req.user.id,
+          status: "pending",
+        },
+        {
+          $set: {
+            status: "cancelled",
+            cancelledAt: new Date(),
+            updatedAt: new Date(),
+          },
+        }
+      );
+
+      if (result.modifiedCount === 0) {
+        return res.status(409).send({
+          success: false,
+          message: "This order has already been processed.",
+        });
+      }
+
+      res.status(200).send({
+        success: true,
+        message: "Your order has been cancelled successfully.",
+        status: "cancelled",
+      });
+    } catch (error) {
+      console.error("Customer order cancellation error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Failed to cancel your order.",
+      });
+    }
+  }
+);
+
 // Create menu item - Vendor only
 app.post("/menu-items", verifyToken, verifyRole("vendor"), async (req, res) => {
   try {
