@@ -1071,6 +1071,8 @@ app.post(
         });
       }
 
+      const createdAt = new Date();
+
       // Never trust customerId, vendorId or status from frontend
       const newOrder = {
         itemId: item._id.toString(),
@@ -1080,7 +1082,8 @@ app.post(
         deliveryAddress: deliveryAddress.trim(),
         message: message.trim(),
         status: "pending",
-        createdAt: new Date(),
+        statusHistory: [{ status: "pending", at: createdAt }],
+        createdAt,
       };
 
       const result = await db.collection("orders").insertOne(newOrder);
@@ -1291,6 +1294,8 @@ app.patch(
         });
       }
 
+      const cancelledAt = new Date();
+
       // Atomic update: only if it is still pending
       const result = await ordersCollection.updateOne(
         {
@@ -1301,8 +1306,11 @@ app.patch(
         {
           $set: {
             status: "cancelled",
-            cancelledAt: new Date(),
-            updatedAt: new Date(),
+            cancelledAt,
+            updatedAt: cancelledAt,
+          },
+          $push: {
+            statusHistory: { status: "cancelled", at: cancelledAt },
           },
         },
       );
@@ -2100,6 +2108,8 @@ app.patch(
         });
       }
 
+      const processedAt = new Date();
+
       const result = await ordersCollection.updateOne(
         {
           _id: new ObjectId(id),
@@ -2109,7 +2119,10 @@ app.patch(
         {
           $set: {
             status,
-            updatedAt: new Date(),
+            updatedAt: processedAt,
+          },
+          $push: {
+            statusHistory: { status, at: processedAt },
           },
         },
       );
@@ -2293,6 +2306,222 @@ app.patch(
 
       res.status(500).send({
         message: "Failed to update menu item status",
+      });
+    }
+  },
+);
+
+// Admin: List registered users (search by name/email, filter by role)
+app.get(
+  "/admin/users",
+  verifyToken,
+  verifyRole("admin"),
+  async (req, res) => {
+    try {
+      const search = req.query.search ?? "";
+      const role = req.query.role ?? "";
+
+      if (typeof search !== "string" || typeof role !== "string") {
+        return res.status(400).send({
+          success: false,
+          message: "Invalid search or role filter.",
+        });
+      }
+
+      const allowedRoles = ["customer", "vendor", "admin"];
+      const trimmedRole = role.trim().toLowerCase();
+      const trimmedSearch = search.trim();
+
+      if (trimmedRole && !allowedRoles.includes(trimmedRole)) {
+        return res.status(400).send({
+          success: false,
+          message: "Invalid role filter.",
+        });
+      }
+
+      const db = await connectDB();
+      const usersCollection = db.collection("users");
+
+      const escapeRegex = (value) =>
+        value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+      const conditions = [];
+
+      if (trimmedRole) {
+        conditions.push({ role: trimmedRole });
+      }
+
+      if (trimmedSearch) {
+        const searchRegex = {
+          $regex: escapeRegex(trimmedSearch),
+          $options: "i",
+        };
+        conditions.push({
+          $or: [{ name: searchRegex }, { email: searchRegex }],
+        });
+      }
+
+      const query =
+        conditions.length === 0 ? {} : { $and: conditions };
+
+      const users = await usersCollection
+        .find(query, {
+          projection: {
+            name: 1,
+            email: 1,
+            image: 1,
+            emailVerified: 1,
+            role: 1,
+            isBlocked: 1,
+            businessName: 1,
+            subscriptionPlan: 1,
+            subscriptionExpiresAt: 1,
+            createdAt: 1,
+            updatedAt: 1,
+          },
+        })
+        .sort({ createdAt: -1 })
+        .toArray();
+
+      const formattedUsers = users.map((user) => ({
+        _id: user._id?.toString() || user.id || null,
+        id: user.id || user._id?.toString() || null,
+        name: user.name || "",
+        email: user.email || "",
+        image: user.image || "",
+        emailVerified: user.emailVerified === true,
+        role: user.role || "",
+        isBlocked: user.isBlocked === true,
+        businessName: user.businessName || "",
+        subscriptionPlan: user.subscriptionPlan || "free",
+        subscriptionExpiresAt: user.subscriptionExpiresAt || null,
+        createdAt: user.createdAt || null,
+        updatedAt: user.updatedAt || null,
+      }));
+
+      res.status(200).send({
+        success: true,
+        users: formattedUsers,
+      });
+    } catch (error) {
+      console.error("Admin users fetch error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Failed to load users.",
+      });
+    }
+  },
+);
+
+// Admin: List subscription transactions (read-only)
+app.get(
+  "/admin/transactions",
+  verifyToken,
+  verifyRole("admin"),
+  async (req, res) => {
+    try {
+      const db = await connectDB();
+      const transactionsCollection = db.collection("transactions");
+      const usersCollection = db.collection("users");
+
+      const transactions = await transactionsCollection
+        .find({})
+        .sort({ createdAt: -1 })
+        .toArray();
+
+      if (transactions.length === 0) {
+        return res.status(200).send({
+          success: true,
+          transactions: [],
+        });
+      }
+
+      const vendorIds = [
+        ...new Set(
+          transactions
+            .map((transaction) => String(transaction.vendorId || ""))
+            .filter(Boolean),
+        ),
+      ];
+
+      // Support Better Auth string IDs and ObjectId IDs
+      const vendorConditions = vendorIds.flatMap((id) => {
+        const conditions = [{ id }, { _id: id }];
+
+        if (ObjectId.isValid(id)) {
+          conditions.push({
+            _id: new ObjectId(id),
+          });
+        }
+
+        return conditions;
+      });
+
+      const vendors = vendorConditions.length
+        ? await usersCollection
+            .find(
+              { $or: vendorConditions },
+              {
+                projection: {
+                  name: 1,
+                  email: 1,
+                  image: 1,
+                  businessName: 1,
+                  subscriptionPlan: 1,
+                  subscriptionExpiresAt: 1,
+                },
+              },
+            )
+            .toArray()
+        : [];
+
+      const formattedTransactions = transactions.map((transaction) => {
+        const vendorId = String(transaction.vendorId || "");
+
+        const vendor = vendors.find(
+          (user) =>
+            String(user.id || "") === vendorId ||
+            String(user._id || "") === vendorId,
+        );
+
+        return {
+          _id: transaction._id?.toString() || null,
+          vendorId: vendorId || null,
+
+          vendor: vendor
+            ? {
+                name: vendor.name || "Vendor",
+                email: vendor.email || "",
+                image: vendor.image || "",
+                businessName: vendor.businessName || vendor.name || "",
+                subscriptionPlan: hasActivePremiumSubscription(vendor)
+                  ? "premium"
+                  : "free",
+              }
+            : null,
+
+          plan: transaction.plan || "",
+          amount: Number(transaction.amount) || 0,
+          currency: transaction.currency || "usd",
+          status: transaction.status || "",
+          stripeInvoiceId: transaction.stripeInvoiceId || null,
+          stripeSubscriptionId: transaction.stripeSubscriptionId || null,
+          stripeSessionId: transaction.stripeSessionId || null,
+          createdAt: transaction.createdAt || null,
+        };
+      });
+
+      res.status(200).send({
+        success: true,
+        transactions: formattedTransactions,
+      });
+    } catch (error) {
+      console.error("Admin transactions fetch error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Failed to load transactions.",
       });
     }
   },
