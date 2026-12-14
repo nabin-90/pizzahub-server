@@ -7,9 +7,19 @@ import { connectDB } from "./config/db.js";
 import { verifyToken } from "./middleware/verifyToken.js";
 import { verifyRole } from "./middleware/verifyRole.js";
 
+import Stripe from "stripe";
+
 import { ObjectId } from "mongodb";
 
 const app = express();
+
+const stripeSecretKey = process.env.STRIPE_SECRET_KEY;
+
+if (!stripeSecretKey) {
+  throw new Error("STRIPE_SECRET_KEY is missing from environment variables.");
+}
+
+const stripe = new Stripe(stripeSecretKey);
 
 app.use(
   cors({
@@ -17,6 +27,547 @@ app.use(
   }),
 );
 
+const getStripeId = (value) =>
+  typeof value === "string" ? value : value?.id || null;
+
+const getVendorFilter = (userId) => {
+  const conditions = [{ id: userId }, { _id: userId }];
+
+  if (ObjectId.isValid(userId)) {
+    conditions.push({
+      _id: new ObjectId(userId),
+    });
+  }
+
+  return {
+    $or: conditions,
+    role: "vendor",
+  };
+};
+
+const getSubscriptionExpiry = (subscription) => {
+  const itemPeriodEnds = (subscription.items?.data || []).map(
+    (item) => item.current_period_end || 0,
+  );
+
+  const periodEnd =
+    subscription.current_period_end || Math.max(0, ...itemPeriodEnds);
+
+  return periodEnd ? new Date(periodEnd * 1000) : null;
+};
+
+const hasActivePremiumSubscription = (vendor) => {
+  const expiryTime = vendor?.subscriptionExpiresAt
+    ? new Date(vendor.subscriptionExpiresAt).getTime()
+    : 0;
+
+  return (
+    vendor?.subscriptionPlan === "premium" &&
+    Number.isFinite(expiryTime) &&
+    expiryTime > Date.now()
+  );
+};
+
+const hasExpectedPrice = (subscription) =>
+  (subscription.items?.data || []).some(
+    (item) => item.price?.id === process.env.STRIPE_PRICE_ID,
+  );
+
+// Stripe webhook — MUST be before express.json()
+
+app.post(
+  "/stripe/webhook",
+  express.raw({ type: "application/json" }),
+  async (req, res) => {
+    const signature = req.headers["stripe-signature"];
+    const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET;
+
+    if (!webhookSecret || !process.env.STRIPE_PRICE_ID) {
+      return res.status(500).send({
+        success: false,
+        message: "Stripe webhook configuration is incomplete.",
+      });
+    }
+
+    // 1. Verify Stripe webhook signature
+    let event;
+
+    try {
+      event = stripe.webhooks.constructEvent(
+        req.body,
+        signature,
+        webhookSecret,
+      );
+    } catch (error) {
+      console.error("Stripe webhook signature verification failed.");
+
+      return res.status(400).send({
+        success: false,
+        message: "Invalid Stripe webhook signature.",
+      });
+    }
+
+    try {
+      const db = await connectDB();
+
+      const usersCollection = db.collection("users");
+      const transactionsCollection = db.collection("transactions");
+
+      switch (event.type) {
+        // ==========================================
+        // 1. Checkout completed
+        // Save subscription and Checkout references.
+        // Do NOT activate Premium here.
+        // ==========================================
+        case "checkout.session.completed": {
+          const checkout = event.data.object;
+
+          const userId = checkout.metadata?.userId;
+
+          if (
+            checkout.mode !== "subscription" ||
+            checkout.status !== "complete" ||
+            !userId ||
+            checkout.client_reference_id !== userId ||
+            checkout.metadata?.role !== "vendor" ||
+            checkout.metadata?.plan !== "premium"
+          ) {
+            break;
+          }
+
+          const subscriptionId = getStripeId(checkout.subscription);
+
+          if (!subscriptionId) break;
+
+          const subscription =
+            await stripe.subscriptions.retrieve(subscriptionId);
+
+          if (
+            !hasExpectedPrice(subscription) ||
+            subscription.metadata?.userId !== userId ||
+            subscription.metadata?.role !== "vendor" ||
+            subscription.metadata?.plan !== "premium"
+          ) {
+            break;
+          }
+
+          const vendorFilter = getVendorFilter(userId);
+
+          const vendor = await usersCollection.findOne(vendorFilter);
+
+          if (!vendor) break;
+
+          const invoiceId =
+            getStripeId(checkout.invoice) ||
+            getStripeId(subscription.latest_invoice);
+
+          // Save Stripe references to the Vendor.
+          await usersCollection.updateOne(vendorFilter, {
+            $set: {
+              stripeCustomerId: getStripeId(checkout.customer),
+
+              stripeSubscriptionId: subscription.id,
+              stripeSubscriptionStatus: subscription.status,
+
+              stripeCheckoutSessionId: checkout.id,
+              stripeCheckoutInvoiceId: invoiceId,
+            },
+          });
+
+          // If invoice.paid was processed first,
+          // attach the Checkout Session ID to its transaction.
+          if (invoiceId) {
+            await transactionsCollection.updateOne(
+              {
+                stripeInvoiceId: invoiceId,
+              },
+              {
+                $set: {
+                  stripeSessionId: checkout.id,
+                },
+              },
+            );
+          }
+
+          break;
+        }
+
+        // ==========================================
+        // 2. Payment successful
+        // Activate Premium and save transaction.
+        // ==========================================
+        case "invoice.paid": {
+          const invoice = event.data.object;
+
+          const subscriptionId =
+            getStripeId(invoice.subscription) ||
+            getStripeId(invoice.parent?.subscription_details?.subscription);
+
+          if (!subscriptionId) break;
+
+          const subscription =
+            await stripe.subscriptions.retrieve(subscriptionId);
+
+          const userId = subscription.metadata?.userId;
+
+          if (
+            !userId ||
+            subscription.metadata?.role !== "vendor" ||
+            subscription.metadata?.plan !== "premium" ||
+            !hasExpectedPrice(subscription)
+          ) {
+            break;
+          }
+
+          if (!["active", "trialing"].includes(subscription.status)) {
+            break;
+          }
+
+          const vendorFilter = getVendorFilter(userId);
+
+          const vendor = await usersCollection.findOne(vendorFilter);
+
+          if (!vendor) break;
+
+          // Avoid an old active subscription replacing
+          // another currently active subscription.
+          const existingExpiry = vendor.subscriptionExpiresAt
+            ? new Date(vendor.subscriptionExpiresAt).getTime()
+            : 0;
+
+          const existingPremiumIsActive =
+            vendor.subscriptionPlan === "premium" &&
+            Number.isFinite(existingExpiry) &&
+            existingExpiry > Date.now();
+
+          if (
+            existingPremiumIsActive &&
+            vendor.stripeSubscriptionId &&
+            vendor.stripeSubscriptionId !== subscription.id
+          ) {
+            break;
+          }
+
+          const subscriptionExpiresAt = getSubscriptionExpiry(subscription);
+
+          if (!subscriptionExpiresAt) {
+            console.error("Stripe subscription expiry date is missing.");
+
+            break;
+          }
+
+          const invoiceId = invoice.id;
+
+          const checkoutSessionId =
+            vendor.stripeCheckoutInvoiceId === invoiceId
+              ? vendor.stripeCheckoutSessionId || null
+              : null;
+
+          // Activate Premium only after verified invoice.paid.
+          await usersCollection.updateOne(vendorFilter, {
+            $set: {
+              subscriptionPlan: "premium",
+              subscriptionExpiresAt,
+
+              stripeCustomerId: getStripeId(invoice.customer),
+
+              stripeSubscriptionId: subscription.id,
+              stripeSubscriptionStatus: subscription.status,
+
+              subscriptionCancelAtPeriodEnd:
+                subscription.cancel_at_period_end || false,
+
+              updatedAt: new Date(),
+            },
+          });
+
+          // Stripe USD amounts are stored in cents.
+          // Convert to major currency units for the assignment.
+          const amount = Number(((invoice.amount_paid || 0) / 100).toFixed(2));
+
+          const paidAt = invoice.status_transitions?.paid_at;
+
+          // One transaction per invoice.
+          // Repeated webhook events update the same transaction.
+          await transactionsCollection.updateOne(
+            {
+              stripeInvoiceId: invoiceId,
+            },
+            {
+              $set: {
+                vendorId: userId,
+                plan: "premium",
+
+                amount,
+                currency: invoice.currency || "usd",
+
+                ...(checkoutSessionId
+                  ? { stripeSessionId: checkoutSessionId }
+                  : {}),
+
+                stripeSubscriptionId: subscription.id,
+                status: "paid",
+              },
+
+              $setOnInsert: {
+                stripeInvoiceId: invoiceId,
+
+                createdAt: paidAt
+                  ? new Date(paidAt * 1000)
+                  : new Date(event.created * 1000),
+              },
+            },
+            {
+              upsert: true,
+            },
+          );
+
+          break;
+        }
+
+        // ==========================================
+        // 3. Subscription created or updated
+        // Update status, cancellation and expiry.
+        // ==========================================
+        case "customer.subscription.created":
+        case "customer.subscription.updated": {
+          const subscription = event.data.object;
+
+          const userId = subscription.metadata?.userId;
+
+          if (
+            !userId ||
+            subscription.metadata?.role !== "vendor" ||
+            subscription.metadata?.plan !== "premium" ||
+            !hasExpectedPrice(subscription)
+          ) {
+            break;
+          }
+
+          const vendorFilter = getVendorFilter(userId);
+
+          const vendor = await usersCollection.findOne(vendorFilter);
+
+          if (!vendor) break;
+
+          // Do not let an old subscription update a newer one.
+          if (
+            vendor.stripeSubscriptionId &&
+            vendor.stripeSubscriptionId !== subscription.id
+          ) {
+            break;
+          }
+
+          const subscriptionExpiresAt = getSubscriptionExpiry(subscription);
+
+          const terminalStatuses = ["canceled", "unpaid", "incomplete_expired"];
+
+          const isTerminal = terminalStatuses.includes(subscription.status);
+
+          const updateOperation = {
+            $set: {
+              stripeSubscriptionId: subscription.id,
+              stripeSubscriptionStatus: subscription.status,
+
+              subscriptionCancelAtPeriodEnd:
+                subscription.cancel_at_period_end || false,
+
+              updatedAt: new Date(),
+
+              ...(isTerminal
+                ? {
+                    subscriptionPlan: "free",
+                    subscriptionCancelAtPeriodEnd: false,
+                  }
+                : {}),
+            },
+          };
+
+          if (isTerminal) {
+            updateOperation.$unset = {
+              subscriptionExpiresAt: "",
+            };
+          } else if (subscriptionExpiresAt) {
+            updateOperation.$set.subscriptionExpiresAt = subscriptionExpiresAt;
+          }
+
+          await usersCollection.updateOne(
+            {
+              ...vendorFilter,
+              ...(vendor.stripeSubscriptionId
+                ? { stripeSubscriptionId: subscription.id }
+                : {}),
+            },
+            updateOperation,
+          );
+
+          break;
+        }
+
+        // ==========================================
+        // 4. Subscription cancelled or expired
+        // Downgrade Vendor to Free.
+        // ==========================================
+        case "customer.subscription.deleted": {
+          const subscription = event.data.object;
+
+          const userId = subscription.metadata?.userId;
+
+          if (
+            !userId ||
+            subscription.metadata?.role !== "vendor" ||
+            subscription.metadata?.plan !== "premium"
+          ) {
+            break;
+          }
+
+          await usersCollection.updateOne(
+            {
+              ...getVendorFilter(userId),
+              stripeSubscriptionId: subscription.id,
+            },
+            {
+              $set: {
+                subscriptionPlan: "free",
+                stripeSubscriptionStatus: "canceled",
+
+                subscriptionCancelAtPeriodEnd: false,
+
+                updatedAt: new Date(),
+              },
+
+              $unset: {
+                subscriptionExpiresAt: "",
+              },
+            },
+          );
+
+          break;
+        }
+
+        // ==========================================
+        // 5. Payment failed
+        // Save failed transaction.
+        // Do NOT activate Premium.
+        // ==========================================
+        case "invoice.payment_failed": {
+          const invoice = event.data.object;
+
+          const subscriptionId =
+            getStripeId(invoice.subscription) ||
+            getStripeId(invoice.parent?.subscription_details?.subscription);
+
+          if (!subscriptionId) break;
+
+          const subscription =
+            await stripe.subscriptions.retrieve(subscriptionId);
+
+          const userId = subscription.metadata?.userId;
+
+          if (
+            !userId ||
+            subscription.metadata?.role !== "vendor" ||
+            subscription.metadata?.plan !== "premium" ||
+            !hasExpectedPrice(subscription)
+          ) {
+            break;
+          }
+
+          const vendorFilter = getVendorFilter(userId);
+
+          const vendor = await usersCollection.findOne(vendorFilter);
+
+          if (!vendor) break;
+
+          // A late failed event must not overwrite
+          // an invoice that has already been paid.
+          const existingTransaction = await transactionsCollection.findOne({
+            stripeInvoiceId: invoice.id,
+          });
+
+          if (existingTransaction?.status === "paid") {
+            break;
+          }
+
+          const checkoutSessionId =
+            vendor.stripeCheckoutInvoiceId === invoice.id
+              ? vendor.stripeCheckoutSessionId || null
+              : null;
+
+          // Do not allow an old subscription to overwrite
+          // the vendor's current subscription reference.
+          if (
+            !vendor.stripeSubscriptionId ||
+            vendor.stripeSubscriptionId === subscription.id
+          ) {
+            await usersCollection.updateOne(vendorFilter, {
+              $set: {
+                ...(vendor.stripeSubscriptionId
+                  ? {}
+                  : { stripeSubscriptionId: subscription.id }),
+                stripeSubscriptionStatus: subscription.status,
+                updatedAt: new Date(),
+              },
+            });
+          }
+
+          const amountDue = Number(
+            ((invoice.amount_due || 0) / 100).toFixed(2),
+          );
+
+          await transactionsCollection.updateOne(
+            {
+              stripeInvoiceId: invoice.id,
+            },
+            {
+              $set: {
+                vendorId: userId,
+                plan: "premium",
+
+                amount: amountDue,
+                currency: invoice.currency || "usd",
+
+                ...(checkoutSessionId
+                  ? { stripeSessionId: checkoutSessionId }
+                  : {}),
+
+                stripeSubscriptionId: subscription.id,
+                status: "failed",
+              },
+
+              $setOnInsert: {
+                stripeInvoiceId: invoice.id,
+                createdAt: new Date(event.created * 1000),
+              },
+            },
+            {
+              upsert: true,
+            },
+          );
+
+          break;
+        }
+
+        default:
+          // Ignore unsupported Stripe events.
+          break;
+      }
+
+      return res.status(200).send({
+        received: true,
+      });
+    } catch (error) {
+      console.error("Stripe webhook processing error:", error.message);
+
+      return res.status(500).send({
+        success: false,
+        message: "Webhook processing failed.",
+      });
+    }
+  },
+);
+
+// JSON middleware for all remaining API routes
 app.use(express.json());
 
 const port = process.env.PORT || 8000;
@@ -84,6 +635,7 @@ app.get("/menu/featured", async (req, res) => {
                 image: 1,
                 businessName: 1,
                 subscriptionPlan: 1,
+                subscriptionExpiresAt: 1,
                 role: 1,
               },
             },
@@ -115,7 +667,9 @@ app.get("/menu/featured", async (req, res) => {
               name: vendor.name,
               businessName: vendor.businessName || vendor.name,
               image: vendor.image || "",
-              subscriptionPlan: vendor.subscriptionPlan || "free",
+              subscriptionPlan: hasActivePremiumSubscription(vendor)
+                ? "premium"
+                : "free",
             }
           : null,
       };
@@ -237,6 +791,7 @@ app.get("/menu", async (req, res) => {
                 image: 1,
                 businessName: 1,
                 subscriptionPlan: 1,
+                subscriptionExpiresAt: 1,
               },
             },
           )
@@ -266,7 +821,9 @@ app.get("/menu", async (req, res) => {
               name: vendor.name,
               businessName: vendor.businessName || vendor.name,
               image: vendor.image || "",
-              subscriptionPlan: vendor.subscriptionPlan || "free",
+              subscriptionPlan: hasActivePremiumSubscription(vendor)
+                ? "premium"
+                : "free",
             }
           : null,
       };
@@ -343,6 +900,7 @@ app.get("/menu/:id", verifyToken, async (req, res) => {
             image: 1,
             businessName: 1,
             subscriptionPlan: 1,
+            subscriptionExpiresAt: 1,
           },
         },
       );
@@ -362,7 +920,9 @@ app.get("/menu/:id", verifyToken, async (req, res) => {
             name: vendor.name,
             businessName: vendor.businessName || vendor.name,
             image: vendor.image || "",
-            subscriptionPlan: vendor.subscriptionPlan || "free",
+            subscriptionPlan: hasActivePremiumSubscription(vendor)
+              ? "premium"
+              : "free",
           }
         : null,
     };
@@ -574,16 +1134,14 @@ app.get(
         ...new Set(
           orders
             .map((order) => String(order.itemId))
-            .filter((id) => ObjectId.isValid(id))
+            .filter((id) => ObjectId.isValid(id)),
         ),
       ];
 
       // Collect unique vendor IDs
       const vendorIds = [
         ...new Set(
-          orders
-            .map((order) => String(order.vendorId))
-            .filter(Boolean)
+          orders.map((order) => String(order.vendorId)).filter(Boolean),
         ),
       ];
 
@@ -599,10 +1157,7 @@ app.get(
 
       // Support Better Auth string IDs and ObjectId IDs
       const vendorConditions = vendorIds.flatMap((id) => {
-        const conditions = [
-          { id },
-          { _id: id },
-        ];
+        const conditions = [{ id }, { _id: id }];
 
         if (ObjectId.isValid(id)) {
           conditions.push({
@@ -627,8 +1182,9 @@ app.get(
                   image: 1,
                   businessName: 1,
                   subscriptionPlan: 1,
+                  subscriptionExpiresAt: 1,
                 },
-              }
+              },
             )
             .toArray()
         : [];
@@ -636,14 +1192,13 @@ app.get(
       // Attach item and vendor details
       const formattedOrders = orders.map((order) => {
         const item = items.find(
-          (menuItem) =>
-            menuItem._id.toString() === String(order.itemId)
+          (menuItem) => menuItem._id.toString() === String(order.itemId),
         );
 
         const vendor = vendors.find(
           (user) =>
             String(user.id || "") === String(order.vendorId) ||
-            String(user._id || "") === String(order.vendorId)
+            String(user._id || "") === String(order.vendorId),
         );
 
         return {
@@ -672,7 +1227,9 @@ app.get(
                   vendor.businessName || vendor.name || "Restaurant",
                 email: vendor.email || "",
                 image: vendor.image || "",
-                subscriptionPlan: vendor.subscriptionPlan || "free",
+                subscriptionPlan: hasActivePremiumSubscription(vendor)
+                  ? "premium"
+                  : "free",
               }
             : null,
         };
@@ -690,7 +1247,7 @@ app.get(
         message: "Failed to fetch your orders.",
       });
     }
-  }
+  },
 );
 
 // Customer: Cancel own pending order
@@ -747,7 +1304,7 @@ app.patch(
             cancelledAt: new Date(),
             updatedAt: new Date(),
           },
-        }
+        },
       );
 
       if (result.modifiedCount === 0) {
@@ -770,7 +1327,7 @@ app.patch(
         message: "Failed to cancel your order.",
       });
     }
-  }
+  },
 );
 
 // Create menu item - Vendor only
@@ -955,7 +1512,7 @@ app.get(
         message: "Failed to fetch your menu items.",
       });
     }
-  }
+  },
 );
 
 // Vendor: Manage own menu item availability
@@ -1052,7 +1609,7 @@ app.patch(
           $set: {
             status: newStatus,
           },
-        }
+        },
       );
 
       if (result.modifiedCount === 0) {
@@ -1075,7 +1632,7 @@ app.patch(
         message: "Failed to update menu availability.",
       });
     }
-  }
+  },
 );
 
 // Vendor: Update own menu item
@@ -1089,14 +1646,8 @@ app.patch(
       const menuItemsCollection = db.collection("menuItems");
 
       const { id } = req.params;
-      const {
-        itemName,
-        category,
-        description,
-        price,
-        location,
-        images,
-      } = req.body || {};
+      const { itemName, category, description, price, location, images } =
+        req.body || {};
 
       if (!ObjectId.isValid(id)) {
         return res.status(400).send({
@@ -1182,8 +1733,7 @@ app.patch(
 
           return (
             url.protocol === "https:" &&
-            (url.hostname === "ibb.co" ||
-              url.hostname.endsWith(".ibb.co"))
+            (url.hostname === "ibb.co" || url.hostname.endsWith(".ibb.co"))
           );
         } catch {
           return false;
@@ -1223,7 +1773,7 @@ app.patch(
             reviewedAt: "",
             reviewedBy: "",
           },
-        }
+        },
       );
 
       if (result.modifiedCount === 0) {
@@ -1251,7 +1801,7 @@ app.patch(
         message: "Failed to update menu item.",
       });
     }
-  }
+  },
 );
 
 // Vendor: Delete own menu item
@@ -1324,7 +1874,7 @@ app.delete(
         message: "Failed to delete menu item.",
       });
     }
-  }
+  },
 );
 
 // Vendor: Get own customer orders
@@ -1359,14 +1909,12 @@ app.get(
         ...new Set(
           orders
             .map((order) => String(order.itemId))
-            .filter((id) => ObjectId.isValid(id))
+            .filter((id) => ObjectId.isValid(id)),
         ),
       ];
 
       const customerIds = [
-        ...new Set(
-          orders.map((order) => String(order.customerId))
-        ),
+        ...new Set(orders.map((order) => String(order.customerId))),
       ];
 
       const items = itemIds.length
@@ -1380,10 +1928,7 @@ app.get(
         : [];
 
       const customerConditions = customerIds.flatMap((id) => {
-        const conditions = [
-          { id },
-          { _id: id },
-        ];
+        const conditions = [{ id }, { _id: id }];
 
         if (ObjectId.isValid(id)) {
           conditions.push({
@@ -1407,21 +1952,20 @@ app.get(
                   email: 1,
                   image: 1,
                 },
-              }
+              },
             )
             .toArray()
         : [];
 
       const formattedOrders = orders.map((order) => {
         const item = items.find(
-          (menuItem) =>
-            menuItem._id.toString() === String(order.itemId)
+          (menuItem) => menuItem._id.toString() === String(order.itemId),
         );
 
         const customer = customers.find(
           (user) =>
             String(user.id || "") === String(order.customerId) ||
-            String(user._id || "") === String(order.customerId)
+            String(user._id || "") === String(order.customerId),
         );
 
         return {
@@ -1460,7 +2004,7 @@ app.get(
         message: "Failed to fetch customer orders.",
       });
     }
-  }
+  },
 );
 
 // Admin: Get menu items by status
@@ -1567,7 +2111,7 @@ app.patch(
             status,
             updatedAt: new Date(),
           },
-        }
+        },
       );
 
       if (result.modifiedCount === 0) {
@@ -1590,7 +2134,7 @@ app.patch(
         message: "Failed to update order status.",
       });
     }
-  }
+  },
 );
 
 // Admin: Approve or reject a menu item
@@ -1769,31 +2313,27 @@ app.get("/dashboard/overview", verifyToken, async (req, res) => {
 
     // Vendor Dashboard Statistics
     if (role === "vendor") {
-      const [
-        totalMenuItems,
-        activeMenuItems,
-        pendingOrders,
-        acceptedOrders,
-      ] = await Promise.all([
-        menuItemsCollection.countDocuments({
-          vendorId: userId,
-        }),
+      const [totalMenuItems, activeMenuItems, pendingOrders, acceptedOrders] =
+        await Promise.all([
+          menuItemsCollection.countDocuments({
+            vendorId: userId,
+          }),
 
-        menuItemsCollection.countDocuments({
-          vendorId: userId,
-          status: "approved",
-        }),
+          menuItemsCollection.countDocuments({
+            vendorId: userId,
+            status: "approved",
+          }),
 
-        ordersCollection.countDocuments({
-          vendorId: userId,
-          status: "pending",
-        }),
+          ordersCollection.countDocuments({
+            vendorId: userId,
+            status: "pending",
+          }),
 
-        ordersCollection.countDocuments({
-          vendorId: userId,
-          status: "accepted",
-        }),
-      ]);
+          ordersCollection.countDocuments({
+            vendorId: userId,
+            status: "accepted",
+          }),
+        ]);
 
       return res.status(200).send({
         success: true,
@@ -1804,8 +2344,7 @@ app.get("/dashboard/overview", verifyToken, async (req, res) => {
           pendingOrders,
           acceptedOrders,
           subscriptionPlan: req.user.subscriptionPlan || "free",
-          subscriptionExpiresAt:
-            req.user.subscriptionExpiresAt || null,
+          subscriptionExpiresAt: req.user.subscriptionExpiresAt || null,
         },
       });
     }
@@ -1932,9 +2471,173 @@ app.get("/auth/vendor-check", verifyToken, verifyRole("vendor"), (req, res) => {
   });
 });
 
+// Vendor: Get current subscription details
+app.get(
+  "/vendor/subscription",
+  verifyToken,
+  verifyRole("vendor"),
+  async (req, res) => {
+    try {
+      const db = await connectDB();
+      const usersCollection = db.collection("users");
+
+      const vendor = await usersCollection.findOne(
+        getVendorFilter(req.user.id),
+      );
+
+      if (!vendor) {
+        return res.status(404).send({
+          success: false,
+          message: "Vendor account not found.",
+        });
+      }
+
+      const expiryTime = vendor.subscriptionExpiresAt
+        ? new Date(vendor.subscriptionExpiresAt).getTime()
+        : 0;
+
+      const isPremiumActive =
+        vendor.subscriptionPlan === "premium" &&
+        Number.isFinite(expiryTime) &&
+        expiryTime > Date.now();
+
+      res.status(200).send({
+        success: true,
+        subscription: {
+          plan: isPremiumActive ? "premium" : "free",
+          expiresAt: vendor.subscriptionExpiresAt || null,
+          status: vendor.stripeSubscriptionStatus || null,
+          cancelAtPeriodEnd: vendor.subscriptionCancelAtPeriodEnd === true,
+          canCancel:
+            isPremiumActive &&
+            Boolean(vendor.stripeSubscriptionId) &&
+            vendor.subscriptionCancelAtPeriodEnd !== true,
+        },
+      });
+    } catch (error) {
+      console.error("Get vendor subscription error:", error);
+
+      res.status(500).send({
+        success: false,
+        message: "Failed to load subscription details.",
+      });
+    }
+  },
+);
+
+// Vendor: Cancel Premium subscription at period end
+app.patch(
+  "/vendor/subscription/cancel",
+  verifyToken,
+  verifyRole("vendor"),
+  async (req, res) => {
+    try {
+      const db = await connectDB();
+      const usersCollection = db.collection("users");
+
+      const vendor = await usersCollection.findOne(
+        getVendorFilter(req.user.id),
+      );
+
+      if (!vendor || !vendor.stripeSubscriptionId) {
+        return res.status(404).send({
+          success: false,
+          message: "No Stripe subscription was found.",
+        });
+      }
+
+      const subscription = await stripe.subscriptions.retrieve(
+        vendor.stripeSubscriptionId,
+      );
+
+      // Verify subscription ownership and plan
+      if (
+        subscription.metadata?.userId !== req.user.id ||
+        subscription.metadata?.role !== "vendor" ||
+        subscription.metadata?.plan !== "premium" ||
+        !hasExpectedPrice(subscription)
+      ) {
+        return res.status(403).send({
+          success: false,
+          message: "You cannot manage this subscription.",
+        });
+      }
+
+      if (
+        ["canceled", "unpaid", "incomplete_expired"].includes(
+          subscription.status,
+        )
+      ) {
+        return res.status(409).send({
+          success: false,
+          message: "This subscription is no longer active.",
+        });
+      }
+
+      if (subscription.cancel_at_period_end) {
+        return res.status(200).send({
+          success: true,
+          message: "Cancellation is already scheduled.",
+        });
+      }
+
+      // Schedule cancellation at the end of the current period
+      const updatedSubscription = await stripe.subscriptions.update(
+        subscription.id,
+        {
+          cancel_at_period_end: true,
+        },
+      );
+
+      const subscriptionExpiresAt = getSubscriptionExpiry(updatedSubscription);
+
+      await usersCollection.updateOne(
+        {
+          ...getVendorFilter(req.user.id),
+          stripeSubscriptionId: subscription.id,
+        },
+        {
+          $set: {
+            stripeSubscriptionStatus: updatedSubscription.status,
+            subscriptionCancelAtPeriodEnd: true,
+            ...(subscriptionExpiresAt ? { subscriptionExpiresAt } : {}),
+            updatedAt: new Date(),
+          },
+        },
+      );
+
+      return res.status(200).send({
+        success: true,
+        message:
+          "Your Premium subscription will be cancelled at the end of the current billing period.",
+        expiresAt: subscriptionExpiresAt,
+      });
+    } catch (error) {
+      console.error("Cancel subscription error:", error);
+
+      return res.status(500).send({
+        success: false,
+        message: "Failed to cancel subscription.",
+      });
+    }
+  },
+);
+
 const startServer = async () => {
   try {
-    await connectDB();
+    const db = await connectDB();
+
+    // Create the invoice idempotency index once at startup,
+    // not on every incoming Stripe webhook request.
+    await db.collection("transactions").createIndex(
+      { stripeInvoiceId: 1 },
+      {
+        unique: true,
+        partialFilterExpression: {
+          stripeInvoiceId: { $type: "string" },
+        },
+      },
+    );
 
     app.listen(port, () => {
       console.log(`PizzaHub server running on port ${port}`);
